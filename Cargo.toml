@@ -1,0 +1,31 @@
+[package]
+name = "zoo"
+description = ""
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Leego <i@leego.io>"]
+keywords = ["gamedev", "game", "bevy"]
+repository = "https://github.com/yihleego/zoo"
+
+[dependencies]
+bevy = { version = "0.18.1", default-features = false, features = ["3d"] }
+bevy-tnua = "0.30"
+bevy-tnua-avian3d = "0.11"
+avian3d = "0.6"
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
