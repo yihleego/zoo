@@ -1,4 +1,3 @@
-use crate::camera::{CameraController, CameraControllerPlugin};
 use avian3d::prelude::*;
 use bevy::color::palettes::css;
 use bevy::platform::collections::HashMap;
@@ -11,9 +10,7 @@ use bevy_tnua::{
 use bevy_tnua_avian3d::prelude::*;
 use std::f32::consts::PI;
 
-mod camera;
-
-const GLTF_PATH: &str = "models/animal-bunny.glb";
+const GLTF_PATH: &str = "models/animal-cat.glb";
 const ANIM_PATH: &str = "models/animal-bunny.glb";
 const ANIMATIONS: [&str; 3] = ["static", "walk", "run"];
 
@@ -24,16 +21,36 @@ fn main() {
             PhysicsPlugins::default(),
             TnuaControllerPlugin::<ControlScheme>::new(FixedUpdate),
             TnuaAvian3dPlugin::new(FixedUpdate),
-            CameraControllerPlugin,
         ))
         .add_systems(Startup, (setup_level, setup_player))
         .add_systems(
             FixedUpdate,
             (apply_controls).in_set(TnuaUserControlsSystems),
         )
-        .add_systems(Update, (handle_animating))
+        .add_systems(FixedUpdate, (follow_player_camera, handle_animating))
         .run();
 }
+
+#[derive(Component)]
+struct Player;
+
+#[derive(Component)]
+struct FollowCamera {
+    offset: Vec3,
+    smoothing: f32,
+}
+
+#[derive(Component)]
+struct CarControllerState {
+    speed: f32,
+}
+
+const MAX_FORWARD_SPEED: f32 = 12.0;
+const MAX_REVERSE_SPEED: f32 = 5.0;
+const FORWARD_ACCELERATION: f32 = 24.0;
+const REVERSE_ACCELERATION: f32 = 18.0;
+const COAST_DECELERATION: f32 = 12.0;
+const TURN_SPEED: f32 = 2.6;
 
 #[derive(TnuaScheme)]
 #[scheme(basis = TnuaBuiltinWalk)]
@@ -45,7 +62,7 @@ impl Default for ControlSchemeConfig {
     fn default() -> Self {
         ControlSchemeConfig {
             basis: TnuaBuiltinWalkConfig {
-                speed: 10.0,
+                speed: 1.0,
                 turning_angvel: 15.0,
                 // The `float_height` must be greater (even if by little) from the distance between
                 // the character's center and the lowest point of its collider.
@@ -91,7 +108,14 @@ fn setup_level(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    commands.spawn((Camera3d::default(), CameraController::default()));
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 6.0, -10.0).looking_at(Vec3::new(0.0, 2.0, 0.0), Vec3::Y),
+        FollowCamera {
+            offset: Vec3::new(0.0, 5.0, 9.0),
+            smoothing: 8.0,
+        },
+    ));
 
     commands.spawn((PointLight::default(), Transform::from_xyz(5.0, 5.0, 5.0)));
 
@@ -158,7 +182,9 @@ fn setup_player(
     commands
         .spawn((
             //SceneRoot(asset_server.load("KayKit_Adventurers_1.0_FREE/Characters/gltf/Knight.glb#Scene0")),
+            Player,
             Transform::from_xyz(0.0, 2.0, 0.0),
+            CarControllerState { speed: 0.0 },
             // We'll need this in the `handle_animating` system to keep track of the players animating
             // state.
             TnuaAnimatingState::<AnimationState>::default(),
@@ -212,36 +238,55 @@ fn play_animation_when_ready(
 }
 
 fn apply_controls(
+    time: Res<Time<Fixed>>,
     keyboard: Res<ButtonInput<KeyCode>>,
-    camera: Single<&Transform, With<Camera3d>>,
-    mut query: Query<(&mut TnuaController<ControlScheme>,)>,
+    mut query: Query<(
+        &mut TnuaController<ControlScheme>,
+        &mut Transform,
+        &mut CarControllerState,
+    )>,
 ) {
-    let Ok((mut controller,)) = query.single_mut() else {
+    let Ok((mut controller, mut transform, mut car_state)) = query.single_mut() else {
         return;
     };
     controller.initiate_action_feeding();
 
-    let mut direction = Vec3::ZERO;
-    if keyboard.pressed(KeyCode::KeyW) {
-        direction.z += 1.0;
-    }
-    if keyboard.pressed(KeyCode::KeyS) {
-        direction.z -= 1.0;
-    }
-    if keyboard.pressed(KeyCode::KeyA) {
-        direction.x -= 1.0;
-    }
-    if keyboard.pressed(KeyCode::KeyD) {
-        direction.x += 1.0;
+    let delta_secs = time.delta_secs();
+    let throttle = keyboard.pressed(KeyCode::KeyW);
+    let reverse = keyboard.pressed(KeyCode::KeyS);
+    let turn_input = if keyboard.pressed(KeyCode::KeyA) {
+        1.0
+    } else if keyboard.pressed(KeyCode::KeyD) {
+        -1.0
+    } else {
+        0.0
+    };
+
+    if throttle {
+        car_state.speed =
+            (car_state.speed + FORWARD_ACCELERATION * delta_secs).min(MAX_FORWARD_SPEED);
+    } else if reverse {
+        car_state.speed =
+            (car_state.speed - REVERSE_ACCELERATION * delta_secs).max(-MAX_REVERSE_SPEED);
+    } else {
+        let coast_step = COAST_DECELERATION * delta_secs;
+        if car_state.speed > 0.0 {
+            car_state.speed = (car_state.speed - coast_step).max(0.0);
+        } else if car_state.speed < 0.0 {
+            car_state.speed = (car_state.speed + coast_step).min(0.0);
+        }
     }
 
-    if direction != Vec3::ZERO {
-        let forward = *camera.forward();
-        let forward = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
-        let right = *camera.right();
-        let right = Vec3::new(right.x, 0.0, right.z).normalize_or_zero();
-        direction = (forward * direction.z + right * direction.x).normalize_or_zero();
-    }
+    let turn_scale = if car_state.speed.abs() > 0.1 {
+        (car_state.speed.abs() / MAX_FORWARD_SPEED).clamp(0.35, 1.0)
+    } else {
+        0.35
+    };
+    let turn_direction = if car_state.speed >= 0.0 { 1.0 } else { -1.0 };
+    transform.rotate_y(turn_input * turn_direction * TURN_SPEED * turn_scale * delta_secs);
+
+    let forward = transform.forward().as_vec3();
+    let desired_motion = forward * car_state.speed;
 
     // Feed the jump action every frame as long as the player holds the jump button. If the player
     // stops holding the jump button, simply stop feeding the action.
@@ -255,15 +300,33 @@ fn apply_controls(
         }));
     }
 
-    let turn_in_place = keyboard.pressed(KeyCode::AltLeft);
-
     // Set the basis every frame. Even if the player doesn't move - just use `desired_velocity:
     // Vec3::ZERO` to reset the previous frame's input.
     controller.basis = TnuaBuiltinWalk {
         // The `desired_motion` determines how the character will move.
-        desired_motion: if turn_in_place { Vec3::ZERO } else { direction },
-        desired_forward: Dir3::new(direction).ok(),
+        desired_motion,
+        desired_forward: Dir3::new(forward).ok(),
     };
+}
+
+fn follow_player_camera(
+    time: Res<Time>,
+    player: Single<&Transform, (With<Player>, Without<Camera3d>)>,
+    camera: Single<(&mut Transform, &FollowCamera), (With<Camera3d>, Without<Player>)>,
+) {
+    let player_transform = *player;
+    let (mut camera_transform, follow_camera) = camera.into_inner();
+
+    let backward = -player_transform.forward().as_vec3();
+    let target_translation = player_transform.translation
+        + Vec3::Y * follow_camera.offset.y
+        + backward * follow_camera.offset.z;
+    let lerp_factor = 1.0 - (-follow_camera.smoothing * time.delta_secs()).exp();
+
+    camera_transform.translation = camera_transform
+        .translation
+        .lerp(target_translation, lerp_factor);
+    camera_transform.look_at(player_transform.translation + Vec3::Y * 1.5, Vec3::Y);
 }
 
 // This is the important system for this example
